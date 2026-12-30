@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Détecteur de mouvements</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icone-192.png">
+<style>
+:root{color-scheme:light dark;--fond:#eef2f3;--texte:#132226;--accent:#00695c}
+@media(prefers-color-scheme:dark){:root{--fond:#0f1c20;--texte:#e6f0f1;--accent:#4db6ac}}
+body{margin:0;padding:16px;background:var(--fond);color:var(--texte);font:18px system-ui,sans-serif}
+body.alerte{background:#c62828;color:#fff}
+video{width:100%;background:#000;border-radius:8px}
+button{width:100%;padding:16px;font:inherit;font-weight:700;border:0;border-radius:8px;background:var(--accent);color:var(--fond)}
+input{width:100%;font:inherit}
+#captures img{width:48%;margin:1%}
+#plein{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:#000}
+#plein img{width:100%;height:calc(100% - 70px);object-fit:contain}
+#plein a,#plein button{display:inline-block;box-sizing:border-box;width:50%;height:70px;line-height:38px;padding:16px;text-align:center;color:#fff;background:#00695c;border:0;border-radius:0;text-decoration:none;font:inherit;vertical-align:top}
+#cadre{position:relative}
+#cadre video{display:block}
+#infos{position:absolute;left:0;right:0;bottom:0;padding:8px;background:rgba(0,0,0,.6);color:#fff;font-size:14px;white-space:pre-line}
+#infos:empty{display:none}
+</style>
+</head>
+<body>
+<h1>Détecteur de mouvements</h1>
+<div id="cadre"><video id="video" playsinline muted></video><div id="infos"></div></div>
+<p id="etat">Posez le téléphone bien stable, puis démarrez.</p>
+<p><label>Seuil de détection : <span id="val">5</span> % (plus bas = plus sensible)<input id="seuil" type="range" min="1" max="30" value="5"></label></p>
+<p><label>Minuteur avant surveillance (secondes)<input id="delai" type="number" min="0" value="10"></label></p>
+<p><label>Durée de la sonnerie (secondes)<input id="duree" type="number" min="1" max="300" value="10"></label></p>
+<button id="bouton">Démarrer la surveillance</button>
+<p id="ia">Chargement de la détection des visages…</p>
+<p><small>Adresses : © les contributeurs d’OpenStreetMap</small></p>
+<div id="captures"></div>
+<dialog id="plein"><img id="grande" alt="Capture en plein écran"><a id="garder" download="capture.jpg">Enregistrer</a><button id="fermer">Fermer</button></dialog>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/dist/face-api.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const petit = document.createElement('canvas');
+petit.width = 160; petit.height = 120;
+const ctx = petit.getContext('2d', {willReadFrequently: true});
+let flux, audio, minuterie, verrou, avant, demarrage = false;
+let sons = [], finSon = 0, rebours, gps, lieu = 'Position indisponible';
+
+let visagesPrets = false, occupe = false, jusqua = 0;
+(async () => {
+  try {
+    await faceapi.nets.tinyFaceDetector.loadFromUri('https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.13/model');
+    visagesPrets = true;
+    $('ia').textContent = 'Détection des visages prête.';
+  } catch (e) {
+    $('ia').textContent = 'Détection des visages indisponible. Vérifiez internet et rechargez.';
+  }
+})();
+
+async function chercherVisages() {
+  if (!visagesPrets || occupe || Date.now() > jusqua) return;
+  occupe = true;
+  try {
+    const v = $('video');
+    const image = document.createElement('canvas');
+    image.width = v.videoWidth; image.height = v.videoHeight;
+    image.getContext('2d').drawImage(v, 0, 0);
+    const visages = await faceapi.detectAllFaces(image, new faceapi.TinyFaceDetectorOptions({inputSize: 416, scoreThreshold: 0.5}));
+    if (flux && visages.length) {
+      for (const {box} of visages) {
+        const m = box.width * 0.25;
+        const x = Math.max(0, box.x - m), y = Math.max(0, box.y - m);
+        const l = Math.min(image.width - x, box.width + 2 * m), h = Math.min(image.height - y, box.height + 2 * m);
+        const c = document.createElement('canvas');
+        c.width = 480; c.height = 480 * h / l + 56;
+        const g = c.getContext('2d');
+        g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(image, x, y, l, h, 0, 0, 480, 480 * h / l);
+        g.fillStyle = '#fff';
+        g.font = '18px sans-serif';
+        g.fillText('Visage : ' + new Date().toLocaleString('fr'), 8, c.height - 32, 464);
+        ecrire(g, lieu, 8, c.height - 8, 464);
+        ajouter(c);
+      }
+      jusqua = 0;
+    }
+  } catch (e) {
+    $('ia').textContent = 'Erreur pendant la recherche de visage.';
+  }
+  occupe = false;
+}
+
+function ajouter(c) {
+  const img = new Image();
+  img.src = c.toDataURL('image/jpeg', 0.8);
+  img.alt = 'Capture à ' + new Date().toLocaleTimeString('fr');
+  $('captures').prepend(img);
+  while ($('captures').children.length > 12) $('captures').lastChild.remove();
+}
+
+$('captures').onclick = e => {
+  if (e.target.tagName !== 'IMG') return;
+  $('grande').src = $('garder').href = e.target.src;
+  $('garder').download = 'capture-' + Date.now() + '.jpg';
+  $('plein').showModal();
+};
+$('fermer').onclick = () => $('plein').close();
+
+let depart = 0, debutSurveillance = 0;
+const duree = ms => {
+  const t = Math.floor(ms / 1000);
+  return [t / 3600, t / 60 % 60, t % 60].map(n => String(Math.floor(n)).padStart(2, '0')).join(':');
+};
+function afficher() {
+  if (!flux) { $('infos').textContent = ''; return; }
+  const reste = depart - Date.now();
+  $('infos').textContent = new Date().toLocaleString('fr') + '\n' + lieu + '\n' +
+    (reste > 0 ? 'Départ dans ' + duree(reste + 999) : 'Surveillance depuis ' + duree(Date.now() - debutSurveillance));
+}
+setInterval(afficher, 250);
+
+let adresse = '', dernier = 0, ancien = '';
+function composer(c) {
+  return (adresse ? adresse + ' | ' : '') + 'GPS : ' + c.latitude.toFixed(5) + ', ' + c.longitude.toFixed(5) + ' (à ' + Math.round(c.accuracy) + ' m près)';
+}
+async function situer(c) {
+  const cle = c.latitude.toFixed(4) + ',' + c.longitude.toFixed(4);
+  if (cle !== ancien) adresse = '';
+  lieu = composer(c);
+  if (cle === ancien || Date.now() - dernier < 15000) return;
+  dernier = Date.now();
+  try {
+    const rep = await fetch('https://nominatim.openstreetmap.org/reverse?format=jsonv2&accept-language=fr&lat=' + c.latitude + '&lon=' + c.longitude);
+    if (!rep.ok) return;
+    adresse = (await rep.json()).display_name || '';
+    ancien = cle;
+    lieu = composer(c);
+  } catch (e) {}
+}
+
+$('seuil').oninput = () => $('val').textContent = $('seuil').value;
+
+function bip() {
+  const debut = audio.currentTime;
+  if (debut < finSon) return;
+  const duree = Math.min(300, Math.max(1, +$('duree').value || 10));
+  finSon = debut + duree + 10;
+  sons = [];
+  for (let t = 0; t < duree; t += 0.5) {
+    const o = audio.createOscillator();
+    o.frequency.value = 1500;
+    o.connect(audio.destination);
+    o.start(debut + t);
+    o.stop(debut + Math.min(t + 0.25, duree));
+    sons.push(o);
+  }
+}
+
+function ecrire(x, texte, gauche, bas, largeur) {
+  const [a, b] = texte.includes(' | ') ? texte.split(' | ') : ['', texte];
+  x.fillText(b, gauche, bas, largeur);
+  if (!a) return;
+  x.fillStyle = 'rgba(0,0,0,.6)';
+  x.fillRect(0, 0, x.canvas.width, 34);
+  x.fillStyle = '#fff';
+  x.fillText(a, gauche, 24, largeur);
+}
+
+function capture() {
+  const c = document.createElement('canvas');
+  c.width = 640; c.height = 640 * $('video').videoHeight / $('video').videoWidth;
+  c.getContext('2d').drawImage($('video'), 0, 0, c.width, c.height);
+  const x = c.getContext('2d');
+  const h = 56;
+  x.fillStyle = 'rgba(0,0,0,.6)';
+  x.fillRect(0, c.height - h, c.width, h);
+  x.fillStyle = '#fff';
+  x.font = '20px sans-serif';
+  x.fillText(new Date().toLocaleString('fr'), 10, c.height - 32, c.width - 20);
+  ecrire(x, lieu, 10, c.height - 8, c.width - 20);
+  ajouter(c);
+}
+
+function analyser() {
+  if (!$('video').videoWidth) return;
+  ctx.filter = 'blur(2px)';
+  ctx.drawImage($('video'), 0, 0, 160, 120);
+  const d = ctx.getImageData(0, 0, 160, 120).data;
+  const gris = new Float32Array(19200);
+  let n = 0;
+  for (let i = 0; i < 19200; i++) {
+    gris[i] = 0.3 * d[4*i] + 0.59 * d[4*i+1] + 0.11 * d[4*i+2];
+    if (avant && Math.abs(gris[i] - avant[i]) > 25) n++;
+  }
+  avant = gris;
+  const change = n / 192;
+  const alerte = change > $('seuil').value;
+  document.body.classList.toggle('alerte', alerte);
+  $('etat').textContent = (alerte ? 'Mouvement détecté' : 'Surveillance en cours') + ' (changement : ' + change.toFixed(1) + ' %)';
+  if (alerte) { bip(); capture(); jusqua = Date.now() + 5000; }
+  chercherVisages();
+}
+
+function arreter() {
+  clearInterval(minuterie);
+  flux.getTracks().forEach(p => p.stop());
+  clearInterval(rebours);
+  sons.forEach(o => o.stop());
+  sons = []; finSon = 0; jusqua = 0;
+  if (gps !== undefined) navigator.geolocation.clearWatch(gps);
+  if (verrou) verrou.release().catch(() => {});
+  flux = avant = verrou = null;
+  document.body.classList.remove('alerte');
+  $('bouton').textContent = 'Démarrer la surveillance';
+  $('etat').textContent = 'Surveillance arrêtée.';
+}
+
+async function ecranAllume() {
+  try { verrou = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (flux && !document.hidden) ecranAllume();
+});
+
+$('bouton').onclick = async () => {
+  if (flux) return arreter();
+  if (demarrage) return;
+  demarrage = true;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    audio.resume();
+    flux = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}});
+    $('video').srcObject = flux;
+    await $('video').play();
+    ecranAllume();
+    lieu = 'Position indisponible';
+    if (navigator.geolocation) gps = navigator.geolocation.watchPosition(
+      p => situer(p.coords),
+      () => {}, {enableHighAccuracy: true});
+    let reste = Math.max(0, Math.floor(+$('delai').value || 0));
+    depart = debutSurveillance = Date.now() + reste * 1000;
+    const compter = () => {
+      if (reste > 0) { $('etat').textContent = 'Départ dans ' + reste-- + ' s'; return; }
+      clearInterval(rebours);
+      minuterie = setInterval(analyser, 1000);
+      $('etat').textContent = 'Surveillance en cours';
+    };
+    rebours = setInterval(compter, 1000);
+    compter();
+    $('bouton').textContent = 'Arrêter la surveillance';
+  } catch (e) {
+    $('etat').textContent = 'Caméra inaccessible. Ouvrez la page en https et autorisez la caméra.';
+  }
+  demarrage = false;
+};
+</script>
+</body>
+</html>
